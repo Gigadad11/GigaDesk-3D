@@ -6,6 +6,13 @@ import { useStore } from '../../store/useStore'
 import { api } from '../../api/client'
 import ToggleBar from '../UI/ToggleBar'
 
+// Zoom levels: ELEV_ZOOM is max AWS Terrarium supports (15).
+// SAT_ZOOM drives Esri World Imagery resolution (~1.25 m/px at 17).
+// 3×3 grid at ELEV_ZOOM=15 covers ~2.6 km × 2.6 km — project-scale, not city-scale.
+const ELEV_ZOOM = 15
+const SAT_ZOOM = 17
+const SAT_SCALE = Math.pow(2, SAT_ZOOM - ELEV_ZOOM) // = 4 sub-tiles per axis
+
 // --- Tile math ---
 function latLonToTile(lat, lon, zoom) {
   const n = Math.pow(2, zoom)
@@ -45,6 +52,44 @@ async function loadImagePixels(url) {
     img.onerror = reject
     img.src = url
   })
+}
+
+// Stitch SAT_SCALE×SAT_SCALE Esri zoom-SAT_ZOOM tiles into one 1024×1024 canvas texture
+// for a single elevation tile at (elevTx, elevTy, ELEV_ZOOM).
+async function buildSatTexture(elevTx, elevTy) {
+  const satStartX = elevTx * SAT_SCALE
+  const satStartY = elevTy * SAT_SCALE
+  const TILE_PX = 256
+  const canvasSize = TILE_PX * SAT_SCALE // 1024
+
+  const canvas = document.createElement('canvas')
+  canvas.width = canvasSize
+  canvas.height = canvasSize
+  const ctx = canvas.getContext('2d')
+  ctx.fillStyle = '#2d4a2d'
+  ctx.fillRect(0, 0, canvasSize, canvasSize)
+
+  const promises = []
+  for (let dy = 0; dy < SAT_SCALE; dy++) {
+    for (let dx = 0; dx < SAT_SCALE; dx++) {
+      const tx = satStartX + dx
+      const ty = satStartY + dy
+      const drawX = dx * TILE_PX
+      const drawY = dy * TILE_PX
+      promises.push(new Promise((resolve) => {
+        const img = new Image()
+        img.crossOrigin = 'anonymous'
+        img.onload = () => { ctx.drawImage(img, drawX, drawY, TILE_PX, TILE_PX); resolve() }
+        img.onerror = resolve
+        img.src = api.satelliteTileUrl(SAT_ZOOM, tx, ty)
+      }))
+    }
+  }
+
+  await Promise.all(promises)
+  const texture = new THREE.CanvasTexture(canvas)
+  texture.colorSpace = THREE.SRGBColorSpace
+  return texture
 }
 
 // --- Scene builder ---
@@ -99,22 +144,27 @@ function createScene(canvas) {
 async function buildTerrain(scene, lat, lon, showSatellite, refs) {
   if (refs.terrainGroup) {
     scene.remove(refs.terrainGroup)
-    refs.terrainGroup.traverse((obj) => { if (obj.geometry) obj.geometry.dispose(); if (obj.material) obj.material.dispose() })
+    refs.terrainGroup.traverse((obj) => {
+      if (obj.geometry) obj.geometry.dispose()
+      if (obj.material) {
+        if (obj.material.map) obj.material.map.dispose()
+        obj.material.dispose()
+      }
+    })
   }
 
-  const zoom = 13
-  const { x: tx, y: ty } = latLonToTile(lat, lon, zoom)
+  const { x: tx, y: ty } = latLonToTile(lat, lon, ELEV_ZOOM)
 
-  // Use 3x3 tile grid
+  // 3×3 grid at ELEV_ZOOM=15 → ~2.6 km × 2.6 km at Boise latitude
   const group = new THREE.Group()
-  const tileSize = tileMetersWide(lat, zoom)
+  const tileSize = tileMetersWide(lat, ELEV_ZOOM)
 
   for (let dy = -1; dy <= 1; dy++) {
     for (let dx = -1; dx <= 1; dx++) {
       const ttx = tx + dx
       const tty = ty + dy
 
-      const origin = tileOriginLatLon(ttx, tty, zoom)
+      const origin = tileOriginLatLon(ttx, tty, ELEV_ZOOM)
       const offsetX = (origin.lon - lon) * Math.PI / 180 * 6371000 * Math.cos(lat * Math.PI / 180)
       const offsetZ = -(origin.lat - lat) * Math.PI / 180 * 6371000
 
@@ -124,22 +174,19 @@ async function buildTerrain(scene, lat, lon, showSatellite, refs) {
 
       let material
       if (showSatellite) {
-        const satUrl = api.satelliteTileUrl(zoom, ttx, tty)
-        const texture = new THREE.TextureLoader().load(satUrl)
-        texture.colorSpace = THREE.SRGBColorSpace
+        // Each terrain tile gets a stitched SAT_SCALE×SAT_SCALE canvas of zoom-SAT_ZOOM
+        // satellite tiles → 1024×1024 px at ~1.25 m/px for site-level clarity.
+        const texture = await buildSatTexture(ttx, tty)
         material = new THREE.MeshLambertMaterial({ map: texture })
       } else {
         material = new THREE.MeshLambertMaterial({ color: 0x5a7a4a, wireframe: false })
       }
 
       try {
-        const elevUrl = api.elevationTileUrl(zoom, ttx, tty)
+        const elevUrl = api.elevationTileUrl(ELEV_ZOOM, ttx, tty)
         const { data, width, height } = await loadImagePixels(elevUrl)
         const positions = geometry.attributes.position.array
 
-        // After rotateX(-PI/2): position array is (x, y, z) where y is up
-        // PlaneGeometry vertices: row-major, Y was elevation before rotation, now Y after rotation = old Z
-        // We need to set Y (up) for each vertex
         const numVerts = (segments + 1) * (segments + 1)
         for (let i = 0; i < numVerts; i++) {
           const col = i % (segments + 1)
