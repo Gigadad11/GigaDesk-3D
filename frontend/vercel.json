@@ -5,8 +5,12 @@
       "destination": "https://nest-johnny-timing-goto.trycloudflare.com/api/:path*"
     },
     {
+      "source": "/gigadesk3d",
+      "destination": "/index.html"
+    },
+    {
       "source": "/gigadesk3d/:path*",
-      "destination": "/gigadesk3d/index.html"
+      "destination": "/index.html"
     }
   ],
   "headers": [
