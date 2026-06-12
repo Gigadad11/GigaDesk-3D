@@ -35,14 +35,11 @@ def get_processor(ext: str):
     if ext == ".xml":
         from processors.landxml_processor import process_landxml
         return process_landxml
-    if ext in (".gltf", ".glb"):
-        return None  # Pass-through
     return None
 
 
 async def process_file_background(file_id: str, filepath: Path, ext: str, output_path: Path):
-    db = await get_db()
-    async with db:
+    async with get_db() as db:
         await db.execute("UPDATE project_files SET status='processing' WHERE id=?", (file_id,))
         await db.commit()
 
@@ -50,7 +47,7 @@ async def process_file_background(file_id: str, filepath: Path, ext: str, output
         if ext == ".pdf":
             from processors.pdf_processor import process_pdf
             meta = process_pdf(str(filepath))
-            async with db:
+            async with get_db() as db:
                 await db.execute(
                     "UPDATE project_files SET status='complete', metadata=? WHERE id=?",
                     (json.dumps(meta), file_id),
@@ -59,8 +56,7 @@ async def process_file_background(file_id: str, filepath: Path, ext: str, output
             return
 
         if ext in (".gltf", ".glb"):
-            # Pass-through — serve the original
-            async with db:
+            async with get_db() as db:
                 await db.execute(
                     "UPDATE project_files SET status='complete', glb_path=? WHERE id=?",
                     (str(filepath), file_id),
@@ -75,7 +71,7 @@ async def process_file_background(file_id: str, filepath: Path, ext: str, output
         loop = asyncio.get_event_loop()
         meta = await loop.run_in_executor(None, processor, str(filepath), str(output_path))
 
-        async with db:
+        async with get_db() as db:
             await db.execute(
                 "UPDATE project_files SET status='complete', glb_path=?, metadata=? WHERE id=?",
                 (str(output_path), json.dumps(meta), file_id),
@@ -83,7 +79,7 @@ async def process_file_background(file_id: str, filepath: Path, ext: str, output
             await db.commit()
 
     except Exception as e:
-        async with db:
+        async with get_db() as db:
             await db.execute(
                 "UPDATE project_files SET status='error', error_msg=? WHERE id=?",
                 (str(e)[:500], file_id),
@@ -98,9 +94,7 @@ async def upload_file(
     file: UploadFile = File(...),
     category: str = Form("proposed"),
 ):
-    # Validate project exists
-    db = await get_db()
-    async with db:
+    async with get_db() as db:
         async with db.execute("SELECT id FROM projects WHERE id=?", (project_id,)) as cur:
             if not await cur.fetchone():
                 raise HTTPException(404, "Project not found")
@@ -110,7 +104,6 @@ async def upload_file(
         raise HTTPException(415, UNSUPPORTED_MSG[ext])
     if ext not in SUPPORTED_3D and ext not in SUPPORTED_DOC:
         raise HTTPException(415, f"Unsupported file type: {ext}")
-
     if category not in ("existing", "proposed", "document"):
         raise HTTPException(400, "category must be: existing, proposed, or document")
 
@@ -119,7 +112,6 @@ async def upload_file(
     filepath = UPLOAD_DIR / stored_name
     output_path = OUTPUT_DIR / f"{file_id}.glb"
 
-    # Stream upload to disk
     size = 0
     async with aiofiles.open(filepath, "wb") as out:
         while chunk := await file.read(1024 * 1024):
@@ -130,7 +122,7 @@ async def upload_file(
             await out.write(chunk)
 
     now = datetime.now(timezone.utc).isoformat()
-    async with db:
+    async with get_db() as db:
         await db.execute(
             """INSERT INTO project_files
                (id, project_id, original_name, stored_name, file_type, category, status, created_at)
@@ -142,14 +134,12 @@ async def upload_file(
             row = await cur.fetchone()
 
     background_tasks.add_task(process_file_background, file_id, filepath, ext, output_path)
-
     return dict(row)
 
 
 @router.get("/api/projects/{project_id}/files", response_model=list[FileInfo])
 async def list_files(project_id: str):
-    db = await get_db()
-    async with db:
+    async with get_db() as db:
         async with db.execute(
             "SELECT * FROM project_files WHERE project_id=? ORDER BY created_at DESC",
             (project_id,),
@@ -160,8 +150,7 @@ async def list_files(project_id: str):
 
 @router.get("/api/files/{file_id}", response_model=FileInfo)
 async def get_file(file_id: str):
-    db = await get_db()
-    async with db:
+    async with get_db() as db:
         async with db.execute("SELECT * FROM project_files WHERE id=?", (file_id,)) as cur:
             row = await cur.fetchone()
     if not row:
@@ -171,9 +160,10 @@ async def get_file(file_id: str):
 
 @router.get("/api/files/{file_id}/model")
 async def get_model(file_id: str):
-    db = await get_db()
-    async with db:
-        async with db.execute("SELECT status, glb_path, error_msg FROM project_files WHERE id=?", (file_id,)) as cur:
+    async with get_db() as db:
+        async with db.execute(
+            "SELECT status, glb_path, error_msg FROM project_files WHERE id=?", (file_id,)
+        ) as cur:
             row = await cur.fetchone()
     if not row:
         raise HTTPException(404, "File not found")
@@ -192,9 +182,10 @@ async def patch_file(file_id: str, data: FilePatch):
     if not fields:
         raise HTTPException(400, "No fields to update")
     set_clause = ", ".join(f"{k}=?" for k in fields)
-    db = await get_db()
-    async with db:
-        await db.execute(f"UPDATE project_files SET {set_clause} WHERE id=?", [*fields.values(), file_id])
+    async with get_db() as db:
+        await db.execute(
+            f"UPDATE project_files SET {set_clause} WHERE id=?", [*fields.values(), file_id]
+        )
         await db.commit()
         async with db.execute("SELECT * FROM project_files WHERE id=?", (file_id,)) as cur:
             row = await cur.fetchone()
@@ -205,9 +196,10 @@ async def patch_file(file_id: str, data: FilePatch):
 
 @router.delete("/api/files/{file_id}", status_code=204)
 async def delete_file(file_id: str):
-    db = await get_db()
-    async with db:
-        async with db.execute("SELECT stored_name, glb_path FROM project_files WHERE id=?", (file_id,)) as cur:
+    async with get_db() as db:
+        async with db.execute(
+            "SELECT stored_name, glb_path FROM project_files WHERE id=?", (file_id,)
+        ) as cur:
             row = await cur.fetchone()
         if row:
             (UPLOAD_DIR / row["stored_name"]).unlink(missing_ok=True)
