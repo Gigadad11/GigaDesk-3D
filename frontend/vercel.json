@@ -2,7 +2,7 @@
   "rewrites": [
     {
       "source": "/gigadesk3d/api/:path*",
-      "destination": "https://gigadesk-3d-backend.up.railway.app/api/:path*"
+      "destination": "https://nest-johnny-timing-goto.trycloudflare.com/api/:path*"
     },
     {
       "source": "/gigadesk3d/:path*",
