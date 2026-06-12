@@ -27,9 +27,17 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="GigaDesk 3D", version="1.0.0", lifespan=lifespan)
 
+ALLOWED_ORIGINS = [
+    "http://localhost:5173",
+    "http://localhost:3000",
+    "https://hesiodholdings.com",
+    "https://www.hesiodholdings.com",
+    "https://gigadesk-3d.vercel.app",
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://localhost:3000"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
